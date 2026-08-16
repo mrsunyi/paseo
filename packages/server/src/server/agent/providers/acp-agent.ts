@@ -268,6 +268,27 @@ export function buildACPClientCapabilities(
   return meta && Object.keys(meta).length > 0 ? { ...capabilities, _meta: meta } : capabilities;
 }
 
+/**
+ * ACP `session/fork` takes no boundary parameter, so a plain fork copies the
+ * whole conversation and cannot power rewind on its own. An agent opts in to
+ * conversation rewind by setting `_meta.rewindToMessageId: true` on its fork
+ * capability, declaring that its `session/fork` implementation accepts a
+ * provider message id under the same key in the fork request `_meta` and
+ * truncates the forked session's history at that message. `loadSession` is
+ * required as well so the truncated history can be replayed into the timeline.
+ */
+export const ACP_FORK_REWIND_META_KEY = "rewindToMessageId";
+
+export function supportsACPForkRewind(
+  agentCapabilities: ACPAgentCapabilities | null | undefined,
+): boolean {
+  if (!agentCapabilities?.loadSession) {
+    return false;
+  }
+  const fork = agentCapabilities.sessionCapabilities?.fork;
+  return fork?._meta?.[ACP_FORK_REWIND_META_KEY] === true;
+}
+
 // Suppress interactive auth side-effects (e.g. Gemini CLI opening a Google
 // sign-in URL in the browser) when probing an ACP agent for models/modes.
 // NO_BROWSER is honored by Gemini CLI; other ACP agents ignore it.
@@ -1466,7 +1487,10 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   constructor(config: AgentSessionConfig, options: ACPAgentSessionOptions) {
     this.provider = options.provider;
     this.terminateProcess = options.terminateProcess ?? terminateWithTreeKill;
-    this.capabilities = options.capabilities;
+    // Copy the (client-level, potentially shared) flags: initializeNewSession
+    // and initializeResumedSession flip per-session bits once the agent's
+    // advertised capabilities are known.
+    this.capabilities = { ...options.capabilities };
     this.logger = options.logger.child({ module: "agent", provider: options.provider });
     this.runtimeSettings = options.runtimeSettings;
     this.defaultCommand = options.defaultCommand;
@@ -1505,7 +1529,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       const spawned = await this.spawnProcess();
       this.child = spawned.child;
       this.connection = spawned.connection;
-      this.agentCapabilities = spawned.initialize.agentCapabilities ?? null;
+      this.applyDiscoveredAgentCapabilities(spawned.initialize);
 
       const response = await this.runACPRequest(() =>
         this.connection!.newSession({
@@ -1539,7 +1563,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       const spawned = await this.spawnProcess();
       this.child = spawned.child;
       this.connection = spawned.connection;
-      this.agentCapabilities = spawned.initialize.agentCapabilities ?? null;
+      this.applyDiscoveredAgentCapabilities(spawned.initialize);
       this.sessionId = handle.sessionId;
       this.bootstrapThreadEventPending = true;
 
@@ -1586,6 +1610,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       );
     }
     throw error;
+  }
+
+  private applyDiscoveredAgentCapabilities(initialize: InitializeResponse): void {
+    this.agentCapabilities = initialize.agentCapabilities ?? null;
+    this.capabilities.supportsRewindConversation = supportsACPForkRewind(this.agentCapabilities);
   }
 
   async run(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<AgentRunResult> {
@@ -2149,6 +2178,63 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     if (response.behavior === "deny" && response.interrupt && this.connection && this.sessionId) {
       await this.connection.cancel({ sessionId: this.sessionId });
     }
+  }
+
+  async revertConversation(input: { messageId: string }): Promise<void> {
+    if (this.closed) {
+      throw new Error(`${this.provider} session is closed`);
+    }
+    if (!this.connection || !this.sessionId) {
+      throw new Error(`${this.provider} session is not initialized`);
+    }
+    if (!this.capabilities.supportsRewindConversation) {
+      throw new Error(
+        `${this.provider} does not support conversation rewind: the agent must advertise the ACP session/fork capability with _meta.${ACP_FORK_REWIND_META_KEY} and loadSession`,
+      );
+    }
+
+    const connection = this.connection;
+    const forked = await this.runACPRequest(() =>
+      connection.unstable_forkSession({
+        sessionId: this.sessionId!,
+        cwd: this.config.cwd,
+        mcpServers: this.acpMcpServers(),
+        _meta: { [ACP_FORK_REWIND_META_KEY]: input.messageId },
+      }),
+    );
+    // Rebind before the replay: session/update notifications are dropped
+    // unless they address the current session id. If the replay fails, the
+    // session stays bound to the fork and the error propagates as a rewind
+    // failure. Any message state buffered against the pre-fork session is
+    // stale and must not leak into the replayed timeline.
+    this.sessionId = forked.sessionId;
+    this.pendingUserMessage = null;
+    this.fallbackAssistantMessageId = null;
+
+    // Replay the forked (truncated) history so the daemon's forced timeline
+    // hydration rebuilds the conversation from it, then re-announce the
+    // thread so persistence follows the fork.
+    this.persistedHistory.length = 0;
+    this.replayingHistory = true;
+    try {
+      const response = await this.runACPRequest(() =>
+        connection.loadSession({
+          sessionId: forked.sessionId,
+          cwd: this.config.cwd,
+          mcpServers: this.acpMcpServers(),
+        }),
+      );
+      this.deliverTranslatedEvents(this.flushPendingUserMessage());
+      this.applySessionState(response);
+    } finally {
+      this.replayingHistory = false;
+    }
+    this.historyPending = this.persistedHistory.length > 0;
+    this.pushEvent({
+      type: "thread_started",
+      provider: this.provider,
+      sessionId: forked.sessionId,
+    });
   }
 
   describePersistence(): AgentPersistenceHandle | null {

@@ -667,6 +667,15 @@ Example: relabel a discovered model without replacing the full list:
 
 When an `additionalModels` entry has the same `id` as a discovered model, it updates that model in place.
 
+### Conversation rewind
+
+ACP `session/fork` takes no boundary parameter, so a plain fork copies the whole conversation. Paseo enables message-level rewind for an ACP provider only when the agent opts in during `initialize`:
+
+- `agentCapabilities.loadSession` is set, so the forked session's history can be replayed, and
+- `agentCapabilities.sessionCapabilities.fork._meta.rewindToMessageId` is `true`, declaring that the agent's `session/fork` accepts a boundary.
+
+On rewind, Paseo sends `session/fork` with `_meta.rewindToMessageId` set to the provider message id of the rewound-to user message. The agent forks the session with that message and everything after it excluded, and returns the forked session id. Paseo rebinds the session to the fork, replays its history through `session/load`, and the conversation continues from the fork. Agents without the opt-in keep the previous behavior: no rewind controls.
+
 ---
 
 ## Provider override reference

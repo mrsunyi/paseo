@@ -3774,3 +3774,233 @@ describe("ACP session/load invariant — cwd and mcpServers always passed", () =
     });
   });
 });
+
+describe("ACPAgentSession conversation rewind via session/fork", () => {
+  const FORK_REWIND_CAPABILITIES = {
+    loadSession: true,
+    sessionCapabilities: { fork: { _meta: { rewindToMessageId: true } } },
+  };
+
+  function makeRewindSession(args: {
+    agentCapabilities: Record<string, unknown>;
+    forkSession?: ReturnType<typeof vi.fn>;
+    loadSession?: ReturnType<typeof vi.fn>;
+    capabilities?: AgentCapabilityFlags;
+  }) {
+    const forkSession =
+      args.forkSession ??
+      vi.fn().mockResolvedValue({
+        sessionId: "session-2",
+        modes: null,
+        models: null,
+        configOptions: [],
+      });
+    const loadSession =
+      args.loadSession ??
+      vi.fn().mockResolvedValue({
+        sessionId: "session-2",
+        modes: null,
+        models: null,
+        configOptions: [],
+      });
+    const newSession = vi.fn().mockResolvedValue({
+      sessionId: "session-1",
+      modes: null,
+      models: null,
+      configOptions: [],
+    });
+
+    class TestSession extends ACPAgentSession {
+      protected override async spawnProcess(): Promise<SpawnedACPProcess> {
+        return {
+          child: createProbeChildStub(),
+          connection: {
+            prompt: vi.fn(),
+            newSession,
+            loadSession,
+            unstable_forkSession: forkSession,
+          } as unknown as ClientSideConnection,
+          initialize: { agentCapabilities: args.agentCapabilities },
+        } as SpawnedACPProcess;
+      }
+    }
+
+    const session = new TestSession(
+      { provider: "claude-acp", cwd: "/tmp/paseo-acp-test" },
+      {
+        provider: "claude-acp",
+        logger: createTestLogger(),
+        defaultCommand: ["claude", "--acp"],
+        defaultModes: [],
+        capabilities: args.capabilities ?? {
+          supportsStreaming: true,
+          supportsSessionPersistence: true,
+          supportsDynamicModes: true,
+          supportsMcpServers: true,
+          supportsReasoningStream: true,
+          supportsToolInvocations: true,
+        },
+      },
+    );
+
+    return { session, forkSession, loadSession, newSession };
+  }
+
+  test("keeps rewind disabled when the agent does not advertise session/fork", async () => {
+    const { session, forkSession } = makeRewindSession({
+      agentCapabilities: { loadSession: true },
+    });
+
+    await session.initializeNewSession();
+
+    expect(session.capabilities.supportsRewindConversation).toBe(false);
+    await expect(session.revertConversation({ messageId: "msg-1" })).rejects.toThrow(
+      "does not support conversation rewind",
+    );
+    expect(forkSession).not.toHaveBeenCalled();
+  });
+
+  test("keeps rewind disabled when fork lacks the rewindToMessageId opt-in", async () => {
+    const { session } = makeRewindSession({
+      agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } },
+    });
+
+    await session.initializeNewSession();
+
+    expect(session.capabilities.supportsRewindConversation).toBe(false);
+  });
+
+  test("keeps rewind disabled when the agent cannot replay the forked session", async () => {
+    const { session } = makeRewindSession({
+      agentCapabilities: {
+        sessionCapabilities: { fork: { _meta: { rewindToMessageId: true } } },
+      },
+    });
+
+    await session.initializeNewSession();
+
+    expect(session.capabilities.supportsRewindConversation).toBe(false);
+  });
+
+  test("enables rewind when the agent advertises bounded fork and loadSession", async () => {
+    const { session } = makeRewindSession({ agentCapabilities: FORK_REWIND_CAPABILITIES });
+
+    await session.initializeNewSession();
+
+    expect(session.capabilities.supportsRewindConversation).toBe(true);
+  });
+
+  test("does not leak the discovered rewind flag into the shared capability flags", async () => {
+    const sharedCapabilities: AgentCapabilityFlags = {
+      supportsStreaming: true,
+      supportsSessionPersistence: true,
+      supportsDynamicModes: true,
+      supportsMcpServers: true,
+      supportsReasoningStream: true,
+      supportsToolInvocations: true,
+    };
+    const { session } = makeRewindSession({
+      agentCapabilities: FORK_REWIND_CAPABILITIES,
+      capabilities: sharedCapabilities,
+    });
+
+    await session.initializeNewSession();
+
+    expect(session.capabilities.supportsRewindConversation).toBe(true);
+    expect(sharedCapabilities.supportsRewindConversation).toBeUndefined();
+  });
+
+  test("forks with the rewind boundary, rebinds, and replays the truncated history", async () => {
+    let session!: ACPAgentSession;
+    const loadSession = vi.fn().mockImplementation(async () => {
+      await session.sessionUpdate({
+        sessionId: "session-2",
+        update: {
+          sessionUpdate: "user_message_chunk",
+          messageId: "msg-1",
+          content: { type: "text", text: "first prompt" },
+        } as SessionUpdate,
+      });
+      await session.sessionUpdate({
+        sessionId: "session-2",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "assistant-1",
+          content: { type: "text", text: "first response" },
+        } as SessionUpdate,
+      });
+      return { sessionId: "session-2", modes: null, models: null, configOptions: [] };
+    });
+    const forkSession = vi.fn().mockResolvedValue({
+      sessionId: "session-2",
+      modes: null,
+      models: null,
+      configOptions: [],
+    });
+    ({ session } = makeRewindSession({
+      agentCapabilities: FORK_REWIND_CAPABILITIES,
+      forkSession,
+      loadSession,
+    }));
+
+    await session.initializeNewSession();
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+
+    await session.revertConversation({ messageId: "msg-42" });
+
+    expect(forkSession).toHaveBeenCalledWith({
+      sessionId: "session-1",
+      cwd: "/tmp/paseo-acp-test",
+      mcpServers: [],
+      _meta: { rewindToMessageId: "msg-42" },
+    });
+    expect(loadSession).toHaveBeenCalledWith({
+      sessionId: "session-2",
+      cwd: "/tmp/paseo-acp-test",
+      mcpServers: [],
+    });
+    expect(session.id).toBe("session-2");
+    expect(session.describePersistence()?.sessionId).toBe("session-2");
+    expect(events).toContainEqual({
+      type: "thread_started",
+      provider: "claude-acp",
+      sessionId: "session-2",
+    });
+
+    const history: AgentStreamEvent[] = [];
+    for await (const event of session.streamHistory()) {
+      history.push(event);
+    }
+    expect(history).toEqual([
+      {
+        type: "timeline",
+        provider: "claude-acp",
+        item: { type: "user_message", text: "first prompt", messageId: "msg-1" },
+      },
+      {
+        type: "timeline",
+        provider: "claude-acp",
+        item: { type: "assistant_message", text: "first response", messageId: "assistant-1" },
+      },
+    ]);
+  });
+
+  test("propagates fork failures without rebinding the session", async () => {
+    const forkSession = vi.fn().mockRejectedValue(new Error("session/fork failed"));
+    const loadSession = vi.fn();
+    const { session } = makeRewindSession({
+      agentCapabilities: FORK_REWIND_CAPABILITIES,
+      forkSession,
+      loadSession,
+    });
+
+    await session.initializeNewSession();
+    await expect(session.revertConversation({ messageId: "msg-42" })).rejects.toThrow(
+      "session/fork failed",
+    );
+
+    expect(session.id).toBe("session-1");
+    expect(loadSession).not.toHaveBeenCalled();
+  });
+});
